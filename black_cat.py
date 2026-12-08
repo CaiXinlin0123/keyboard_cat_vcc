@@ -167,7 +167,13 @@ keyrow(314, [('`',192,1,white)]+[(v,ord(v),1,white) for v in '1234567890']+[('-'
 keyrow(328, [('Tab',9,1.5,blue)]+[(v,ord(v),1,white) for v in 'QWERTYUIOP']+[('[',219,1,white),(']',221,1,white),('\\',220,1.5,white)])
 keyrow(342, [('Caps',20,1.8,green)]+[(v,ord(v),1,white) for v in 'ASDFGHJKL']+[(';',186,1,white),("'",222,1,white),('Enter',13,2.2,blue)])
 keyrow(356, [('Shift',16,2.3,orange)]+[(v,ord(v),1,white) for v in 'ZXCVBNM']+[(',',188,1,white),('.',190,1,white),('/',191,1,white),('Shift',16,2.7,orange)])
-keyrow(370, [('Ctrl',17,1.4,blue),('Win',91,1.2,white),('Alt',18,1.3,green),('空格',32,6.1,aqua),('Alt',18,1.3,green),('Win',92,1.2,white),('Ctrl',17,1.5,blue)])
+ARROW_KEYS = {37:'←', 38:'↑', 40:'↓', 39:'→'}
+FIREWORK_KEYS = {32, 8, 13}
+ARROW_DIRECTIONS = {'←':(-1,0), '↑':(0,-1), '↓':(0,1), '→':(1,0)}
+SPARK_DIRECTIONS = tuple((math.cos(i*math.tau/10), math.sin(i*math.tau/10)) for i in range(10))
+keyrow(370, [('Ctrl',17,1.4,blue),('Win',91,1.2,white),('Alt',18,1.3,green),('空格',32,4.8,aqua),
+             ('Alt',18,1.1,green),('Win',92,1.0,white),('Ctrl',17,1.2,blue)]
+       + [(arrow,code,.76,white) for code,arrow in ARROW_KEYS.items()])
 def project(x, y, z=0):
     # Rotate the board towards the cat and project its plane into a slanted view.
     u = 1-(x-69)/252
@@ -185,7 +191,13 @@ RISE_TIME, HOVER_TIME = .76, .5
 def add_floating_key(code, now):
     if 96 <= code <= 105:
         code = ord('0') + code - 96
-    if not (48 <= code <= 57 or 65 <= code <= 90):
+    if code in ARROW_KEYS:
+        label = ARROW_KEYS[code]
+    elif code in FIREWORK_KEYS:
+        label = code
+    elif 48 <= code <= 57 or 65 <= code <= 90:
+        label = chr(code)
+    else:
         return
     x,y = key_positions[code]
     # Start near the middle after a pause; a full row wraps to the oldest slot.
@@ -194,7 +206,7 @@ def add_floating_key(code, now):
         slot = (floating_keys[-1][-1]+1) % FLOAT_SLOTS
     if len(floating_keys) == FLOAT_SLOTS:
         floating_keys.pop(0)
-    floating_keys.append((now,chr(code),random.choice(float_colors),x,y-13,slot))
+    floating_keys.append((now,label,random.choice(float_colors),x,y-13,slot))
 
 def pale(color, amount):
     rgb = [int(color[i:i+2],16) for i in (1,3,5)]
@@ -210,11 +222,50 @@ def dark_color(color):
         return DARK_PALETTE[white]
     return shade(color,.54)
 
+def draw_hint_symbol(x, y, label, ink, font_size):
+    if label in ARROW_DIRECTIONS:
+        dx,dy = ARROW_DIRECTIONS[label]
+        length = font_size*.63
+        wing = length*.75
+        tip_x,tip_y = x+dx*length,y+dy*length
+        fork_x,fork_y = tip_x-dx*wing,tip_y-dy*wing
+        stroke = dict(fill=ink,width=font_size*.38,capstyle=tk.ROUND,
+                      joinstyle=tk.ROUND,tags='floating_key')
+        c.create_line(x-dx*length,y-dy*length,tip_x,tip_y,**stroke)
+        c.create_line(fork_x-dy*wing,fork_y+dx*wing,tip_x,tip_y,
+                      fork_x+dy*wing,fork_y-dx*wing,**stroke)
+    else:
+        c.create_text(x,y,text=label,font=('Microsoft YaHei UI',font_size,'bold'),
+                      fill=ink,tags='floating_key')
+
+def draw_firework(x, y, age, initial_color, dark):
+    # Let the spark rise from the pressed key, then burst and fall in place.
+    lift = min(1,age/.16)
+    y -= 24*lift*(2-lift)
+    progress = max(0,(age-.16)/(RISE_TIME+HOVER_TIME-.16))
+    offset = float_colors.index(initial_color)
+    palette = [colors.palette_color('浮字按键提示',slot) for slot in float_colors]
+    if dark:
+        palette = [pale(tint,.25) for tint in palette]
+    if age < .16:
+        c.create_line(x,y+5,x,y,width=3,capstyle=tk.ROUND,fill=palette[offset],tags='floating_key')
+        return
+    for i,(dx,dy) in enumerate(SPARK_DIRECTIONS):
+        radius = (18 if i%2 else 26)*progress*(2-progress)
+        tail = max(0,radius-(2+5*(1-progress))*(1-progress))
+        drop = 12*progress**2
+        c.create_line(x+dx*tail,y+dy*tail+drop,x+dx*radius,y+dy*radius+drop,
+                      fill=palette[(offset+i)%len(palette)],width=3-2*progress,
+                      capstyle=tk.ROUND,tags='floating_key')
+
 def draw_floating_keys(now, chest):
     floating_keys[:] = [item for item in floating_keys if now-item[0] < RISE_TIME+HOVER_TIME]
     dark = colors.themes['浮字按键提示'].get()
     display_style = colors.floating_style.get()
     for born,label,color,x,y,slot in floating_keys:
+        if label in FIREWORK_KEYS:
+            draw_firework(x,y,now-born,color,dark)
+            continue
         color=colors.palette_color('浮字按键提示',color)
         end_x = chest[0]+(slot-(FLOAT_SLOTS-1)/2)*FLOAT_SPACING
         end_y = chest[1]
@@ -237,19 +288,17 @@ def draw_floating_keys(now, chest):
         if display_style == 'keycap':
             c.create_line(cx-4,cy,cx+4,cy,width=18,capstyle=tk.ROUND,
                           fill=face_color,tags='floating_key')
-            c.create_text(cx,cy,text=label,font=('Microsoft YaHei UI',9,'bold'),
-                          fill='#ffffff' if dark else pale('#29363d',.32*(1-progress)),tags='floating_key')
+            draw_hint_symbol(cx,cy,label,'#ffffff' if dark else pale('#29363d',.32*(1-progress)),9)
             continue
-        style = dict(text=label,font=('Microsoft YaHei UI',11,'bold'),tags='floating_key')
         if display_style == 'text':
-            c.create_text(cx+1,cy+1,fill=shade(face_color,.68),**style)
-            c.create_text(cx-1,cy-1,fill=pale(face_color,.72),**style)
-            c.create_text(cx,cy,fill=face_color,**style)
+            draw_hint_symbol(cx+1,cy+1,label,shade(face_color,.68),11)
+            draw_hint_symbol(cx-1,cy-1,label,pale(face_color,.72),11)
+            draw_hint_symbol(cx,cy,label,face_color,11)
             continue
         ink_color = {'black':'#000000','white':'#ffffff'}.get(display_style,colors.floating_ink)
         if ink_color == '#ff00ff':
             ink_color = '#fe00ff'
-        c.create_text(cx,cy,fill=ink_color,**style)
+        draw_hint_symbol(cx,cy,label,ink_color,11)
 
 def toggle_key_display():
     floating_keys.clear()
