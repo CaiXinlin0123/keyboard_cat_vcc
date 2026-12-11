@@ -3,6 +3,7 @@ from tkinter import ttk
 from coat_painter import BODY, HEAD, TAIL, BOB_X, BOB_Y, BOB_RADIUS, CoatPainter, leg_projection, heel_outline, coat_outline
 from cat_colors import CatColors, PRESETS, KEY_BASE, KEY_ACCENTS
 from cat_updates import UpdateReminder
+from pen_input import PenInput
 import ctypes
 from ctypes import wintypes
 import time
@@ -1510,17 +1511,25 @@ def tick():
     if show_keys.get():
         watched.update(range(96,106))
     pressed={k for k in watched if user32.GetAsyncKeyState(k)&0x8000}
+    pen_moved,pen_dx,pen_dy,pen_down,pen_tapped=pen_input.sample()
+    if pen_down:
+        pressed.add(1)
     if live.drag and live.drag['hit']:
         pressed.discard(1)
+        pen_tapped=False
     fresh=pressed-previous
+    if pen_tapped:
+        fresh.add(1)
     was_playing_toy = play.kind in TOYS
     playing=play.update(now,cursor,pressed,near_face)
     live.mouse_blocked=bool(near_face or play.near_neck(cursor) or playing or play.hover or
                             play.kind in ('paper','offer','invite','tap','chin') or
                             (live.drag and (live.drag.get('chin') or live.drag.get('tap'))))
-    mouse_moved=last_mouse is not None and mouse!=last_mouse
+    cursor_moved=last_mouse is not None and mouse!=last_mouse
+    mouse_moved=cursor_moved or pen_moved
     if not live.paused and not live.mouse_blocked and mouse_moved:
-        live.mouse_offset = move_mini_mouse(live.mouse_offset, mouse[0]-last_mouse[0], mouse[1]-last_mouse[1])
+        dx,dy=(mouse[0]-last_mouse[0], mouse[1]-last_mouse[1]) if cursor_moved else (pen_dx,pen_dy)
+        live.mouse_offset = move_mini_mouse(live.mouse_offset, dx,dy)
     was_asleep=not live.paused and not was_playing_toy and now-live.last_activity>=SLEEP_AFTER
     waking=was_asleep and bool(fresh.intersection(key_positions))
     if was_asleep and not waking and not live.mouse_blocked and (mouse_moved or fresh & {1,2}):
@@ -1528,7 +1537,7 @@ def tick():
     if colors.click_marks.get() and not live.paused and not live.mouse_blocked:
         for button in fresh & {1,2}:
             live.click_started[button]=now
-    if mouse_moved or pressed & {1,2}:
+    if mouse_moved or pressed & {1,2} or pen_tapped:
         live.mouse_active_until=now+2
         live.mouse_work_until=now+.35
     if live.mouse_blocked:
@@ -1536,9 +1545,11 @@ def tick():
     if fresh-{1,2}:
         live.last_key_time=now
     if not live.paused:
+        if pen_tapped:
+            live.pressed_until[1]=now+.10
         for code in pressed:
             live.pressed_until[code]=now+.10
-    if pressed or previous or mouse_moved or was_playing_toy:
+    if pressed or previous or mouse_moved or pen_tapped or was_playing_toy:
         live.last_activity=now
     if not live.paused:
         for side,code in live.stroke_key.items():
@@ -1868,11 +1879,15 @@ if (!$wasRegistered -or [IO.File]::ReadAllText($env:VCC_LINK_STAMP) -cne $env:VC
         # A read-only profile or an unavailable shell should not prevent play.
         pass
 
+pen_input=PenInput()
 tick()
 if args.smoke_test:
     root.after(1200,root.destroy)
 elif __name__ == '__main__':
     root.after_idle(setup_windows_shortcuts)
     root.after(5000,updates.daily)
-root.mainloop()
+try:
+    root.mainloop()
+finally:
+    pen_input.close()
 
