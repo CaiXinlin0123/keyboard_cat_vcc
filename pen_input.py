@@ -1,6 +1,7 @@
-"""Read pen reports in the background without capturing the pen from other apps."""
+"""Transient pen and key states for the pet. Never suppress other apps' input."""
 import ctypes as C
 import struct
+import time
 from ctypes import wintypes as W
 
 user = C.WinDLL('user32', use_last_error=True)
@@ -43,31 +44,131 @@ HEADER_SIZE = C.sizeof(Header)
 DIGITIZER = 0x0d
 IN_RANGE, TIP = 0x32, 0x42
 # Pen, external digitizer, and drivers that expose an absolute pointing mouse.
-COLLECTIONS = ((DIGITIZER, 2), (DIGITIZER, 1), (1, 2))
+MOUSE = (1, 2)
+COLLECTIONS = ((DIGITIZER, 2), (DIGITIZER, 1), MOUSE)
+KEYBOARD = (1, 6)
+
+
+class KeyFrames:
+    """Merge held keys and taps between two animation frames on Tk's thread."""
+    def __init__(self, codes):
+        self.watched = frozenset(codes).union(range(96, 106))
+        self.down = {}
+        self.held = set()
+        self.polled = set()
+        self.taps = set()
+        self.released = set()
+
+    def event(self, device, code, up):
+        # Raw Input may distinguish the two Shift, Ctrl and Alt keys.
+        if 160 <= code <= 165:
+            code = 16 + (code-160)//2
+        if code not in self.watched:
+            return
+        token = (device, code)
+        if up:
+            self.down.pop(token, None)
+            self.released.add(code)
+        else:
+            # Ignore auto-repeat and a make already seen by polling. A break
+            # followed by another make within one frame is a genuine new tap.
+            if token not in self.down and (code not in self.held or code in self.released):
+                self.taps.add(code)
+            self.down[token] = time.perf_counter()
+
+    def remove_device(self, device):
+        self.down = {k:v for k,v in self.down.items() if k[0] != device}
+
+    @staticmethod
+    def caps(codes):
+        # The miniature keyboard has a single row for both sets of digits.
+        return {code-48 if 96 <= code <= 105 else code for code in codes}
+
+    def sample(self, polled, now):
+        # Let a polling release clear a missing break. Raw-only presses
+        # expire as well if a device vanishes without notifying Windows.
+        lifted = self.polled - polled - self.taps
+        self.polled = polled.copy()
+        self.down = {k:v for k,v in self.down.items()
+                     if k[1] not in lifted and (k[1] in polled or now-v < 1.25)}
+        held = polled | {code for _,code in self.down}
+        fresh = (held-self.held) | self.taps
+        self.held = held
+        self.taps.clear()
+        self.released.clear()
+        return self.caps(held | fresh), self.caps(fresh)
+
+    def reset(self):
+        self.held.clear()
+        self.taps.clear()
+        self.released.clear()
+
 
 class PenInput:
-    def __init__(self):
+    def __init__(self, key_codes=()):
+        self._codes = tuple(key_codes)
+        self._registered = set()
+        self.proc = callback(self._message)
+        self.window = None
+        self.restart()
+
+    @property
+    def keyboard_ready(self):
+        return KEYBOARD in self._registered
+
+    @property
+    def mouse_ready(self):
+        return MOUSE in self._registered
+
+    @property
+    def pen_ready(self):
+        return any(page == DIGITIZER for page, _ in self._registered)
+
+    def take_pen_activity(self):
+        """Report only actual HID pen movement/contact, not mouse emulation."""
+        seen = self._pen_activity
+        self._pen_activity = False
+        return seen
+
+    def restart(self):
+        """Recreate the message window on its owner thread. Polling works independently."""
+        self.close()
+        self.keys = KeyFrames(self._codes)
         self.down = set()
         self.positions = {}
         self.descriptors = {}
         self.dx = self.dy = 0
-        self.moved = self.tapped = False
-        self.proc = callback(self._message)
+        self.moved = self.tapped = self._pen_activity = False
+        if self.window:  # Failed destruction: keep the original callback and try again later.
+            return False
         self.window = create_window(0, 'STATIC', None, 0, 0, 0, 0, 0, -3, None, None, None)
-        if self.window:
-            devices = (Device * len(COLLECTIONS))(*(Device(p,u,0x2100,self.window) for p,u in COLLECTIONS))
-            if not subclass(self.window,self.proc,1,0) or not register(devices,len(devices),C.sizeof(Device)):
-                self.close()
+        if not self.window:
+            return False
+        if not subclass(self.window,self.proc,1,0):
+            self.close()
+            return False
+        # Register separately so a missing collection cannot disable the
+        # others. INPUTSINK | DEVNOTIFY, without NOLEGACY or capture.
+        collections = (*COLLECTIONS, KEYBOARD) if self._codes else COLLECTIONS
+        for page, usage in collections:
+            device = Device(page,usage,0x2100,self.window)
+            if register(C.byref(device),1,C.sizeof(Device)):
+                self._registered.add((page,usage))
+        return True
 
     def close(self):
-        if self.window:
-            destroy_window(self.window)
+        for page, usage in self._registered:
+            device = Device(page,usage,1,None)  # RIDEV_REMOVE
+            register(C.byref(device),1,C.sizeof(Device))
+        self._registered.clear()
+        if self.window and destroy_window(self.window):
             self.window = None
 
     def _message(self, hwnd, msg, wp, lp, ident, ref):
         if msg == 0xff:  # WM_INPUT
             self._read(lp)
         elif msg == 0xfe and wp == 2:  # GIDC_REMOVAL
+            self.keys.remove_device(lp)
             self.down.discard(lp)
             self.positions.pop(lp,None)
             self.descriptors.pop(lp,None)
@@ -91,6 +192,10 @@ class PenInput:
                 self._contact(device,True)
             if buttons & 2:
                 self._contact(device,False)
+        elif header.kind == 1 and len(buf) >= HEADER_SIZE+16:  # RAWKEYBOARD
+            scan,flags,code = struct.unpack_from('<HH2xH',buf,HEADER_SIZE)
+            if scan != 0xff:
+                self.keys.event(device,code,bool(flags & 1))
         elif header.kind == 2:
             length,count = struct.unpack_from('<II',buf,HEADER_SIZE)
             start = HEADER_SIZE+8
@@ -121,18 +226,23 @@ class PenInput:
             return set()
         return data, report_ids(IN_RANGE), report_ids(TIP)
 
-    def _contact(self, device, down):
+    def _contact(self, device, down, pen=False):
         if down:
-            self.tapped |= device not in self.down
+            if device not in self.down:
+                self.tapped = True
+                if pen:
+                    self._pen_activity = True
             self.down.add(device)
         else:
             self.down.discard(device)
 
-    def _move(self, device, x, y):
+    def _move(self, device, x, y, pen=False):
         old = self.positions.get(device)
         self.positions[device] = (x,y)
         if old and old != (x,y):
             self.moved = True
+            if pen:
+                self._pen_activity = True
             self.dx += max(-96,min(96,x-old[0]))
             self.dy += max(-96,min(96,y-old[1]))
 
@@ -153,13 +263,13 @@ class PenInput:
                 self.positions.pop(device,None)
                 return
             if report[0] in tip_reports:
-                self._contact(device,TIP in active)
+                self._contact(device,TIP in active,pen=True)
         if not tip_reports:
             pressure = value(DIGITIZER,0x30)
             if pressure is not None:
-                self._contact(device,pressure>0)
+                self._contact(device,pressure>0,pen=True)
         if x is not None and y is not None:
-            self._move(device,x,y)
+            self._move(device,x,y,pen=True)
 
     def sample(self):
         result = self.moved,self.dx,self.dy,bool(self.down),self.tapped

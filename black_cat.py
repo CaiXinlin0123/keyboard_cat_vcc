@@ -3,6 +3,10 @@ from tkinter import ttk
 from coat_painter import BODY, HEAD, TAIL, BOB_X, BOB_Y, BOB_RADIUS, CoatPainter, leg_projection, heel_outline, coat_outline
 from cat_colors import CatColors, PRESETS, KEY_BASE, KEY_ACCENTS
 from cat_updates import UpdateReminder
+from cat_shifts import ShiftController
+from cat_sharing import CatSharing
+from cat_health import ACTIVE_FPS, HealthCheck, profile_paths
+import health_launch
 from pen_input import PenInput
 import ctypes
 from ctypes import wintypes
@@ -21,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk, ImageFilter, ImageChops
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--smoke-test', action='store_true')
+parser.add_argument('--test-build', action='store_true')
 args = parser.parse_args()
 user32 = ctypes.windll.user32
 try:
@@ -28,19 +33,24 @@ try:
 except Exception:
     pass
 root = tk.Tk()
-root.title('小黑猫 · 键盘伙伴')
+root.title('小猫 VCC · Windows 测试版 · 小猫体检' if args.test_build else '小黑猫 · 键盘伙伴')
 root.overrideredirect(True)
 root.attributes('-topmost', True)
 root.configure(bg='#ff00ff')
 root.wm_attributes('-transparentcolor', '#ff00ff')
 W, H = 400, 414
-colors = CatColors(root)
+profile_target, profile_source = profile_paths(args.test_build)
+colors = CatColors(root, profile_source)
+colors.path = profile_target
+health = None
 root.attributes('-alpha', 1 - colors.transparency_percent / 100)
 
 class PetCanvas(tk.Canvas):
     """Draw in the original pose coordinates at the selected display size."""
     keyboard_style = None
     keyboard_tags = ()
+    marking_pet = False
+    opaque_alpha = [0]*128 + [255]*128
 
     def set_brightness(self, percent):
         self.keyboard_style = None
@@ -57,6 +67,9 @@ class PetCanvas(tk.Canvas):
     def _create(self, item_type, args, options):
         if self.keyboard_tags:
             options['tags'] = self.keyboard_tags
+        elif self.marking_pet and item_type != 'image':
+            tags = options.get('tags', ())
+            options['tags'] = (tags, 'pet_target') if isinstance(tags, str) else (*tags, 'pet_target')
         if self.tone is not None:
             for key in ('fill', 'outline'):
                 if options.get(key):
@@ -68,10 +81,11 @@ class PetCanvas(tk.Canvas):
                 options['width'] *= self.zoom
             if 'font' in options:
                 family, size, *styles = options['font']
-                options['font'] = (family, max(1, round(size * self.zoom)), *styles)
+                pixels = max(1, round(abs(size) * self.zoom))
+                options['font'] = (family, -pixels if size < 0 else pixels, *styles)
         return super()._create(item_type, args, options)
 
-    def photo(self, source, fur_base=None):
+    def photo(self, source, fur_base=None, reusable=None):
         if self.zoom != 1:
             source = source.resize(tuple(max(1, round(n * self.zoom)) for n in source.size),
                                    Image.Resampling.LANCZOS)
@@ -81,10 +95,13 @@ class PetCanvas(tk.Canvas):
             alpha = source.getchannel('A')
             fur = Image.new('RGBA', source.size, fur_base)
             fur.alpha_composite(source)
-            fur.putalpha(alpha.point(lambda a: 255 if a >= 128 else 0))
+            fur.putalpha(alpha.point(self.opaque_alpha))
             source = fur
         if self.tone is not None:
             source = source.convert('RGBA').point(self.tone * 3 + list(range(256)))
+        if reusable is not None and source.size == (reusable.width(),reusable.height()):
+            reusable.paste(source)
+            return reusable
         return ImageTk.PhotoImage(source)
 
 c = PetCanvas(root, bg='#ff00ff', highlightthickness=0)
@@ -103,7 +120,7 @@ paw_rest = {"left":(CAT_ORIGIN_X+331*.34,297.54),"right":(CAT_ORIGIN_X+447*.34,2
 
 @dataclass
 class PetPose:
-    last_activity: float = field(default_factory=time.monotonic)
+    last_activity: float = field(default_factory=time.perf_counter)
     mouse_work_until: float = 0
     mouse_blocked: bool = False
     mouse_active_until: float = 0
@@ -190,8 +207,6 @@ float_colors = KEY_ACCENTS
 RISE_TIME, HOVER_TIME = .76, .5
 
 def add_floating_key(code, now):
-    if 96 <= code <= 105:
-        code = ord('0') + code - 96
     if code in ARROW_KEYS:
         label = ARROW_KEYS[code]
     elif code in FIREWORK_KEYS:
@@ -247,7 +262,7 @@ def draw_firework(x, y, age, initial_color, dark):
     offset = float_colors.index(initial_color)
     palette = [colors.palette_color('浮字按键提示',slot) for slot in float_colors]
     if dark:
-        palette = [pale(tint,.25) for tint in palette]
+        palette = [dark_color(tint) for tint in palette]
     if age < .16:
         c.create_line(x,y+5,x,y,width=3,capstyle=tk.ROUND,fill=palette[offset],tags='floating_key')
         return
@@ -330,6 +345,7 @@ def key_label(c,label, x, y, dark):
 def quad(c,points, color, outline=''):
     return c.create_polygon(*[n for point in points for n in point],fill=color,outline=outline,width=1)
 
+@lru_cache(maxsize=256)
 def shade(color, factor):
     return '#'+''.join('%02x'%min(255,int(int(color[i:i+2],16)*factor)) for i in (1,3,5))
 
@@ -380,13 +396,14 @@ def round_volume(name,x,y,w,h,dy=0):
              y+h/2+math.sin(i*math.pi/24)*h/2) for i in range(48)]
     volume(name,points,(x,y,x+w,y+h),dy,smooth=False)
 
+PAW_ARC = tuple((math.cos(a),math.sin(a),.21*math.sin(a)**1.15)
+                for a in (math.radians(i) for i in range(0,181,3)))
+
 def draw_paw(c,x,bottom,w,h,tag,fur,stroke,tip_color,wide_tip=False):
     c.create_oval(x-w,bottom-2*h,x+w,bottom,fill=fur,outline='',tags=tag)
     outer,inner=[],[]
-    for degrees in range(0,181,3):
-        angle=math.radians(degrees)
-        dx,dy=math.cos(angle),math.sin(angle)
-        thickness=(w*.21)*math.sin(angle)**1.15
+    for dx,dy,scale in PAW_ARC:
+        thickness=w*scale
         px,py=x+w*dx,bottom-h+h*dy
         normal=math.hypot(dx/w,dy/h)
         outer.append((px,py))
@@ -402,6 +419,34 @@ def draw_paw(c,x,bottom,w,h,tag,fur,stroke,tip_color,wide_tip=False):
 
 c.coat_overlay = {}
 
+def smooth_outline(points, steps=8):
+    """Sample the closed quadratic spline used by Tk's smooth polygons."""
+    path=[]
+    for i,(x,y) in enumerate(points):
+        ax,ay=points[i-1]
+        bx,by=points[(i+1)%len(points)]
+        for step in range(steps):
+            t=step/steps
+            path.append((x+((ax-x)*(1-t)**2+(bx-x)*t*t)/2,
+                         y+((ay-y)*(1-t)**2+(by-y)*t*t)/2))
+    return path
+
+def torso_test(points):
+    # The reaching foreleg needs many boundary checks. Rasterize just the
+    # torso once at 2x instead of asking Tk to hit-test the entire scene.
+    path=smooth_outline(points)
+    x0=min(x for x,y in path)-2
+    y0=min(y for x,y in path)-2
+    local=[(round(2*(x-x0)),round(2*(y-y0))) for x,y in path]
+    mask=Image.new('1',(max(x for x,y in local)+5,max(y for x,y in local)+5))
+    brush=ImageDraw.Draw(mask)
+    brush.polygon(local,fill=1)
+    brush.line(local+[local[0]],fill=1,width=3)
+    def inside(point):
+        x,y=round(2*(point[0]-x0)),round(2*(point[1]-y0))
+        return 0<=x<mask.width and 0<=y<mask.height and mask.getpixel((x,y))
+    return inside
+
 def draw_coat_shading(c,shapes):
     # Match Tk's closed quadratic splines. Blur the combined silhouette so the
     # neck and patch boundaries stay continuous as the head and shoulders move.
@@ -414,15 +459,7 @@ def draw_coat_shading(c,shapes):
         mask = Image.new('L',size,0)
         brush = ImageDraw.Draw(mask)
         for shape in geometry:
-            path=[]
-            for i,(x,y) in enumerate(shape):
-                ax,ay=shape[i-1]
-                bx,by=shape[(i+1)%len(shape)]
-                for step in range(8):
-                    t=step/8
-                    path.append((x+((ax-x)*(1-t)**2+(bx-x)*t*t)/2-left,
-                                 y+((ay-y)*(1-t)**2+(by-y)*t*t)/2-top))
-            brush.polygon(path,fill=255)
+            brush.polygon([(x-left,y-top) for x,y in smooth_outline(shape)],fill=255)
         # Pad before blurring so all four sides have the same soft falloff.
         padded=Image.new('L',(size[0]+48,size[1]+48))
         padded.paste(mask,(24,24))
@@ -509,7 +546,7 @@ class CatPlay:
             self.next_peek = now+1.2+random.uniform(3.,5.)
 
     def toss(self):
-        self.start_toy('paper', time.monotonic())
+        self.start_toy('paper', time.perf_counter())
 
     def ball(self, now):
         t = max(0, min(1, (now-self.began)/self.paper_duration()))
@@ -801,20 +838,47 @@ play = CatPlay()
 def draw(now, mouse, pressed):
     render_scene(c,painter,play,live,now,mouse,pressed)
 
-def draw_box(canvas, front):
+def draw_box(canvas, front, rise=1., tilt=0., handover=False):
     tag = 'box_front' if front else 'box_back'
+    def project(x, y):
+        return x+tilt*(319-y)/100, 319+(y-319)*rise+tilt*(x-175)*.038
     def panel(points, fill):
-        canvas.create_polygon(*points, fill=fill, outline='#815535', width=1.5, tags=tag)
+        coords = [v for x,y in zip(points[::2],points[1::2]) for v in project(x,y)]
+        canvas.create_polygon(*coords, fill=fill, outline='#815535', width=1.5, tags=tag)
     if front:
         panel((80,218, 256,218, 249,319, 92,319), '#d6a36e')
         panel((256,218, 273,202, 265,299, 249,319), '#bb8658')
         panel((80,218, 256,218, 249,232, 73,232), '#e8bd8c')
         panel((256,218, 273,202, 279,214, 262,230), '#ddb07d')
-        canvas.create_line(154,245, 161,252, 170,253, 178,246, smooth=True,
-                           fill='#9b7048',width=2,tags=tag)
+        if handover:
+            # A little paw-print seal moves with the front panel.
+            for x,y,rx,ry,color in [(167,265,24,22,'#ffedcd'),(167,271,11,8,'#c97854'),
+                    (154,263,3,4,'#c97854'),(162,256,4,5,'#c97854'),
+                    (172,256,4,5,'#c97854'),(180,263,3,4,'#c97854')]:
+                cx,cy=project(x,y)
+                canvas.create_oval(cx-rx,cy-ry*rise,cx+rx,cy+ry*rise,fill=color,outline='',tags=tag)
+        else:
+            canvas.create_line(154,245, 161,252, 170,253, 178,246, smooth=True,
+                               fill='#9b7048',width=2,tags=tag)
     else:
         panel((80,218, 97,202, 273,202, 256,218), '#886144')
         panel((97,202, 87,190, 261,190, 273,202), '#e1b687')
+
+
+def draw_shift_line(canvas, text, arriving, age, ear_y):
+    if not text:
+        return
+    x = 181
+    y = max(22, ear_y-25) + 1.5*math.sin(5*age)
+    fill, edge = ('#e1f6ef','#589482') if arriving else ('#fff1dd','#b67751')
+    label = canvas.create_text(x,y,text=text,font=('Microsoft YaHei UI',-14,'bold'),
+                               fill='#4a3930',tags='shift_line')
+    x1, _, x2, _ = canvas.bbox(label)
+    w = (x2-x1)/canvas.zoom/2 + 14
+    bubble = canvas.create_polygon(x-w+12,y-14, x+w-12,y-14, x+w,y-14, x+w,y,
+        x+w,y+14, x+w-12,y+14, x+5,y+14, x-2,y+22, x-4,y+14, x-w+12,y+14,
+        x-w,y+14, x-w,y, x-w,y-14, smooth=True,fill=fill,outline=edge,width=1.4,tags='shift_line')
+    canvas.tag_lower(bubble,label)
 
 def draw_air_toy(canvas, play, now):
     x,y = play.target
@@ -905,19 +969,48 @@ def draw_keyboard(c, dark, pose, now, pressed):
         c.itemconfigure(f'cap_{code}_{1-down}', state='hidden')
         c.itemconfigure(f'cap_{code}_{down}', state='normal')
     c.down_keys = down_keys
-    c.tag_raise('keyboard_layer')
+    if health is not None and pose is live:
+        health.sample.keycaps(down_keys)
+    # At this point only the body has been drawn. Move those few items
+    # behind the board instead of raising hundreds of cached keycap items.
+    c.tag_lower('!keyboard_layer',c.keyboard_board)
     return c.keyboard_board
 
 
 def render_scene(c,painter,play,pose,now,mouse,pressed):
     c.delete('!keyboard_layer')
-    boxed = play.kind=='box'
-    tuck, peek = play.box_pose(now) if boxed else (0., 0.)
-    tail_fold = play.box_tail_fold(now) if boxed else 0.
-    box_visible = tail_fold >= .95
-    if box_visible:
-        draw_box(c,False)
+    c.marking_pet = False
+    # These easing factors were tuned for 25 ms frames. Use elapsed time so a
+    # change in refresh rate does not change the speed of the cat's movements.
+    steps = 1.
+    if pose is live and 0 < now-last_draw < .1:
+        steps = min(2., (now-last_draw)*40)
+    def ease(rate):
+        return 1 - (1-rate)**steps
+
+    shifting = pose is live and shifts.active
+    boxed = play.kind=='box' or shifting
     stretch = 0.0
+    rise, tilt = 1., 0.
+    if shifting:
+        t = shifts.age(now)
+        # Fold the tail before diving. The new cat pauses at the rim, then
+        # pushes up with its hind feet and lands in a stretch.
+        rise = ramp((t-.39)/.4) * (1-ramp((t-2.87)/.34))
+        box_visible = rise > .01
+        tail_fold = ramp((t-.18)/.46) * (1-ramp((t-2.85)/.45))
+        tuck = ramp((t-.74)/.59) - .57*ramp((t-1.98)/.33) - .43*ramp((t-2.61)/.34)
+        peek = 10*ramp((t-2.02)/.32)*(1-ramp((t-2.58)/.33))
+        wobble = max(0., min(1., (t-1.33)/.65))
+        tilt = 9 * math.sin(4*math.pi*wobble) * math.sin(math.pi*wobble)**.5
+        spring = -5 * math.sin(math.pi*ramp((t-2.74)/.36))
+        stretch = ramp((t-3.07)/.32)*(1-ramp((t-3.61)/.49))
+    else:
+        tuck, peek = play.box_pose(now) if boxed else (0., 0.)
+        tail_fold = play.box_tail_fold(now) if boxed else 0.
+        box_visible = tail_fold >= .95
+    if box_visible:
+        draw_box(c,False,rise,tilt,shifting)
     if play.kind=='stretch':
         phase = (now-play.began)/(play.end-play.began)
         # Push forward quickly, hold the extended pose, then rise more slowly.
@@ -934,12 +1027,12 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     mouse_pose = not pose.paused and (now < pose.mouse_work_until or
                                  (now < pose.mouse_active_until and now-pose.last_key_time>.35))
     leaning = mouse_pose or mouse_down
-    if play.kind:
+    if play.kind or shifting:
         leaning = False
     # Bridge the short gaps between taps so the torso settles during a word.
     sharing = leaning and now < pose.until['right'] + .18 and now-pose.last_key_time < .34
-    pose.typing_balance += (float(sharing)-pose.typing_balance)*.32
-    pose.mouse_lean += (float(leaning)-pose.mouse_lean)*.38
+    pose.typing_balance += (float(sharing)-pose.typing_balance)*ease(.32)
+    pose.mouse_lean += (float(leaning)-pose.mouse_lean)*ease(.38)
     if pose.mouse_lean < .002:
         pose.mouse_lean = 0.0
 
@@ -970,14 +1063,17 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     if play.kind in TOYS or play.kind=='tease' or play.direction:
         gaze_key = play.target
         idle = False
-    if boxed and play.phase=='play':
+    if shifting:
+        gaze_key = (175+peek*4, 250)
+        target_x, target_y = 0., 7*math.sin(math.pi*ramp(t/.75))
+    elif boxed and play.phase=='play':
         target_y += 13*math.sin(math.pi*ramp((now-play.began)/.55))
     elif play.kind=='wand' and play.anchor is not None:
         target_y += 9*ramp((now-play.still_since-.27)/.4)
     if play.kind=='chin':
         target_y -= 9
     follow_x,follow_y = pose.body_follow
-    shoulder_rate=.15 if gaze_key is not None else .28
+    shoulder_rate=ease(.15 if gaze_key is not None else .28)
     pose.body_follow = (follow_x+shoulder_rate*(target_x-follow_x), follow_y+shoulder_rate*(target_y-follow_y))
     # Add a small yaw around the existing three-quarter pose, eased with the reach.
     yaw = math.radians(max(-3.3,min(3.3,.75*pose.body_follow[0])))
@@ -991,7 +1087,7 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         look_direction=(gaze_key[0]-(CAT_ORIGIN_X+390*.34+pose.body_follow[0]))/100
     else:
         look_direction=2*mouse[0]/max(1,root.winfo_screenwidth())-1
-    pose.look_turn += .36*((0 if idle or pose.paused else max(-1,min(1,look_direction)))-pose.look_turn)
+    pose.look_turn += ease(.36)*((0 if idle or pose.paused else max(-1,min(1,look_direction)))-pose.look_turn)
     pounce_x,pounce_y,hunt_wiggle = play.wand_motion(now)
     def ref(x,y,tilt=True):
         x += (x-390)*.7*breath
@@ -1010,7 +1106,10 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
             hip = max(0., min(1., (y-300)/450))
             px += pounce_x*(1-.42*hip) + 3.2*hunt_wiggle*(.15+.85*hip)
             py += pounce_y*(1-.55*hip)
-        if boxed:
+        if shifting:
+            px += (175-px)*.17*tuck + peek
+            py += (193-.90*max(0,py-92))*tuck + spring
+        elif boxed:
             px += (175-px)*.34*tuck+peek
             py += (191-.61*py)*tuck
         return px,py
@@ -1020,15 +1119,18 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     pitch_target = math.copysign(min(1,max(0,abs(distance_y)-10)/140),distance_y)
     if idle or pose.paused or gaze_key is not None:
         pitch_target = 0
-    pose.head_pitch += .17*(pitch_target-pose.head_pitch)
+    pose.head_pitch += ease(.17)*(pitch_target-pose.head_pitch)
     age=max(0,now-pose.expression_start)
     reaction=pose.expression if age < {'squint':.82,'yawn':1.55,'annoyed':ANGER_DURATION}.get(pose.expression,0) else ''
     if not reaction and now<play.tap_squint_until:
         reaction='squint'
     if play.kind=='chin':
         reaction='squint'
-        pose.head_pitch += .3*(-1-pose.head_pitch)
-    if play.kind=='stretch':
+        pose.head_pitch += ease(.3)*(-1-pose.head_pitch)
+    if shifting:
+        gape = max(stretch, math.sin(math.pi*ramp(t/.79)))
+        reaction = 'yawn' if gape > .03 else ''
+    elif play.kind=='stretch':
         reaction='yawn'
         gape=stretch
     else:
@@ -1063,6 +1165,9 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         return '#fe00ff' if color=='#ff00ff' else color
     coat=visible(colors.current['身体'])
     artwork = painter.active() if pose is live else painter.record
+    # Imported preset cats retain their own ID and exact moving vector coat.
+    if artwork and artwork.get('preset') in PRESETS['身体'].values():
+        coat, artwork = artwork['preset'], None
     if artwork:
         coat = visible(artwork['base'])
     ginger_white=coat=='ginger_white'
@@ -1077,7 +1182,6 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     stripe='#af5628' if orange_tabby else '#493c34'
     face_fur=white_fur if tuxedo else flat
     toe_fur=white_fur if tuxedo else flat
-    iris=visible(colors.current['眼睛'])
     pupil=visible(colors.current['瞳孔'])
     dark=colors.themes['键盘'].get()
     mouse_color=visible(colors.current['鼠标'])
@@ -1119,6 +1223,8 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         side=-1 if x<390 else 1
         return px+1.4*height*turn,py+.8*height*turn*side
 
+    # Mark vector shapes as they are drawn, avoiding a second pass through Tk.
+    c.marking_pet = True
     # Tail, broad pear-shaped torso, and tucked white hind toes.
     tail_fur={'calico':'#151515','ginger_white':patch_color}.get(coat,flat)
     band=stripe if tabby else '#e69a55'
@@ -1154,12 +1260,16 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
                 c.create_line(*tail_point(757,567),*tail_point(779,560),fill=stripe,width=18,capstyle=tk.ROUND)
     if artwork:
         painter.render('tail', tail_point)
-    body_shape, head_shape = BODY, HEAD
+    body_shape = [ref(x,y) for x,y in BODY]
+    head_shape = [face(x,y) for x,y in HEAD]
+    def silhouette(shape,fill,width=0):
+        return c.create_polygon(*shape,fill=fill,smooth=True,splinesteps=24,
+                                outline=stroke if width else '',width=width)
     # Put both silhouettes' borders beneath both fills, hiding their common seam.
     if stroke:
-        contour(body_shape,flat,width=1.6)
-        contour(head_shape,face_fur,width=1.6,project_point=face)
-    torso_item = contour(body_shape,flat)
+        silhouette(body_shape,flat,width=1.6)
+        silhouette(head_shape,face_fur,width=1.6)
+    torso_item = silhouette(body_shape,flat)
     play.torso_item=torso_item
     play.neck_bottom=ref(390,475)[1]
     if artwork:
@@ -1204,14 +1314,14 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         if artwork:
             painter.render(str(heel_x), hind_paw_point)
     # One continuous head-and-ears outline, without inner ears or a nose.
-    play.face_item = contour(head_shape,face_fur,project_point=face)
+    play.face_item = silhouette(head_shape,face_fur)
     if tuxedo:
         # Follow the ear silhouette. The lower edge wraps both eyes and
         # turns up between them to leave a tapered white blaze above the muzzle.
-        mask=head_shape[:18]+[(565,302),(545,313),(513,320),(475,316),
+        mask=HEAD[:18]+[(565,302),(545,313),(513,320),(475,316),
              (446,307),(419,292),(402,264),(391,226),(379,203),
              (383,240),(378,270),(362,300),(331,317),(294,327),
-             (254,324),(224,312)]+head_shape[-3:]
+             (254,324),(224,312)]+HEAD[-3:]
         contour(mask,flat,project_point=face)
     if patched:
         contour([(229,207),(230,148),(241,103),(253,83),(271,86),(304,118),
@@ -1234,25 +1344,26 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     if artwork:
         painter.render('head', face)
     if colors.body_shadow.get():
-        draw_coat_shading(c,([ref(x,y) for x,y in body_shape],[face(x,y) for x,y in head_shape]))
-    blink = idle or (now % 5.5 < .13)
+        draw_coat_shading(c,(body_shape,head_shape))
+    blink = idle or (not shifting and now % 5.5 < .13)
     if gaze_key is not None:
         cx,cy=face(388,246,depth=28)
         down=gaze_key[1]-cy
         lowering=max(0,down/max(1,math.hypot(gaze_key[0]-cx,down)))
     else:
         lowering=.35*max(0,pose.head_pitch)
-    pose.eye_lowering+=(lowering-pose.eye_lowering)*(.34 if lowering>pose.eye_lowering else .18)
+    pose.eye_lowering+=(lowering-pose.eye_lowering)*ease(.34 if lowering>pose.eye_lowering else .18)
     eye_scale=1-.22*pose.eye_lowering
     tracking_face = bool(play.direction or play.kind=='tease')
     if tracking_face:
         cursor_x = (mouse[0]-c.winfo_rootx())/c.zoom
         eye_mid_x = (face(316,246,28)[0]+face(459,246,28)[0])/2
         target_dx = max(-8, min(8, (cursor_x-eye_mid_x)*.16))
-        pose.face_gaze_x += .35*(target_dx-pose.face_gaze_x)
+        pose.face_gaze_x += ease(.35)*(target_dx-pose.face_gaze_x)
     else:
         pose.face_gaze_x = 0.0
-    for ex in (316,459):
+    for ex,eye_color in zip((316,459),colors.eye_colors()):
+        iris=visible(eye_color)
         x,y=face(ex,246,depth=28)
         eye_width=17-face_turn*(3.5 if ex==316 else .8)
         eye_width-=1.9*max(0,pose.look_turn if ex==459 else -pose.look_turn)
@@ -1278,7 +1389,10 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
             oval(c,x-eye_width,y-14*eye_scale,x+eye_width,y+14*eye_scale,iris,eye_outline,1.5)
             dx=max(-4,min(4,(mouse[0]/max(1,root.winfo_screenwidth())-.5)*8))
             dy=2*pose.head_pitch
-            if gaze_key is not None:
+            if shifting:
+                # Look into the box, then glance out together over the rim.
+                dx,dy = .35*peek, 2 if t < 1.65 else -1
+            elif gaze_key is not None:
                 vx,vy=gaze_key[0]-x,gaze_key[1]-y
                 distance=max(1,math.hypot(vx,vy))
                 dx,dy=10*vx/distance,3.8*vy/distance
@@ -1315,11 +1429,13 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
             pts=[face(innerx,325+i*19,24),face((innerx+outerx)/2,324+i*25,16),face(outerx,334+i*32,8)]
             c.create_line(*[n for pt in pts for n in pt],fill=whisker,width=1,smooth=True)
     # Pastel keyboard drawn from the supplied reference, kept crisp at pet size.
-    for item in c.find_withtag('!keyboard_layer'):
-        if c.type(item)!='image' and 'box_back' not in c.gettags(item):
-            c.addtag_withtag('pet_target',item)
+    c.marking_pet = False
+    hidden = shifting and tuck >= .999
+    if hidden:
+        # Include custom bitmap layers as well as the default vector coat.
+        c.delete('!keyboard_layer && !box_back')
     if box_visible:
-        draw_box(c,True)
+        draw_box(c,True,rise,tilt,shifting)
     board_layer=draw_keyboard(c, dark, pose, now, pressed)
     # Mouse in the cat's operating direction: palm end near the cat,
     # front buttons farther away, towards the viewer's lower left.
@@ -1346,6 +1462,8 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
     x1,y1=mp(-.6,-.65,3);x2,y2=mp(.25,-.83,3)
     c.create_line(x1,y1,x2,y2,fill=shade(mouse_color,1.15),width=2,smooth=True)
     for side in ('left','right'):
+        if hidden:
+            continue
         reach=pose.mouse_lean
         if side=='left':
             start=ref(306-36*reach,609-94*reach)
@@ -1359,7 +1477,7 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
             rest=ref(447,831)
             edge_x,edge_y=project(190,387)
             contact=(edge_x,edge_y+3)
-        active = now < pose.until[side] and not pose.paused
+        active = now < pose.until[side] and not pose.paused and not shifting
         shoulder_drop = max(0,pose.body_follow[1])*.29
         if side=='left':
             shoulder_drop += 5*reach
@@ -1386,12 +1504,12 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
                 phase=min(1,(elapsed-lift_time)/(duration-lift_time))
             blend=phase*phase*(3-2*phase)
             kx,ky=ax+(bx-ax)*blend,ay+(by-ay)*blend
-        elif not leaning and now < pose.until['right' if side=='left' else 'left']+.28 and not pose.paused:
+        elif not shifting and not leaning and now < pose.until['right' if side=='left' else 'left']+.28 and not pose.paused:
             kx,ky=start[0]+(-8 if side=='left' else 8),start[1]+22
         hand_reach = 0 if active and side=='right' else reach
         tx=kx+(contact[0]-kx)*hand_reach
         ty=ky+(contact[1]-ky)*hand_reach
-        if not active and play.kind=='stretch':
+        if shifting or (not active and play.kind=='stretch'):
             spread = -28 if side=='left' else 28
             tx,ty = rest[0]+spread*stretch,rest[1]+54*stretch
         elif not active and play.kind in TOYS:
@@ -1399,8 +1517,9 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         elif not active and side==play.side and play.kind in ('tease','offer','invite','tap'):
             tx,ty = play.paw(now,rest)
         oldx,oldy=pose.paw_positions[side]
-        if not active and pose is live:
-            tx,ty=oldx+(tx-oldx)*.6,oldy+(ty-oldy)*.6
+        if not active and pose is live and not shifting:
+            follow=ease(.6)
+            tx,ty=oldx+(tx-oldx)*follow,oldy+(ty-oldy)*follow
         pose.paw_positions[side]=(tx,ty)
         sx,sy=start
         tag='foreleg_'+side
@@ -1417,22 +1536,20 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         length=max(1,math.hypot(vx,vy))
         nx,ny=vy/length,-vx/length
         edges=[[],[]]
-        for t,radius in [(0,18),(.18,17),(.48,14),(.72,12),(.94,11.5),(1,11)]:
+        for fraction,radius in [(0,18),(.18,17),(.48,14),(.72,12),(.94,11.5),(1,11)]:
             radius -= (2 if side=='left' else 1)*reach
             for edge,sign in zip(edges,(-1,1)):
-                edge.append((sx+t*vx+sign*radius*nx,sy+t*vy+sign*radius*ny))
+                edge.append((sx+fraction*vx+sign*radius*nx,sy+fraction*vy+sign*radius*ny))
         outline=edges[0]+[(tx,ty+3)]+edges[1][::-1]
         c.create_polygon(*[v for pt in outline for v in pt],smooth=True,
                          fill=white_fur if white_tuxedo else flat,outline='',tags=tag)
         if artwork:
             painter.render(side,leg_projection(side,start,(tx,ty),reach),tag)
+        inside=torso_test(body_shape) if side=='left' and (leaning or reach>.05) else None
         for edge in edges:
-            if side=='left' and (leaning or reach>.05):
+            if inside:
                 # Only ink the exposed segment. Each edge exits the curved torso
                 # at a different point as the shoulder and mouse move.
-                def inside(pt):
-                    x,y=pt
-                    return torso_item in c.find_overlapping(*[v*c.zoom for v in (x-.7,y-.7,x+.7,y+.7)])
                 outside=next((i for i,p in enumerate(edge) if not inside(p)),len(edge))
                 if outside==len(edge):
                     continue
@@ -1498,35 +1615,98 @@ def render_scene(c,painter,play,pose,now,mouse,pressed):
         draw_air_toy(c,play,now)
     if pose is live and floating_keys:
         draw_floating_keys(now,ref(390,575))
+    if pose is live:
+        shifts.draw_badge(c, now)
+    if shifting and shifts.settings['talk']:
+        if t < 1.22:
+            draw_shift_line(c, shifts.goodbye, False, t, ref(390,78)[1])
+        elif t > 2.23:
+            draw_shift_line(c, shifts.hello, True, t, ref(390,78)[1])
+
+# Poll the devices between frames in eco mode. Only the expensive canvas
+# redraws slow down. All three modes return to normal polling when idle.
+POLL_FPS = 40
+tick_timer = None
+last_draw = -math.inf
+next_tick = next_eco_draw = 0.
+try:
+    winmm = ctypes.WinDLL('winmm.dll', winmode=0x800)  # System32
+except OSError:
+    winmm = None
+precise_timer = False
+
+def set_smooth_timer(enabled):
+    """Use fine timing only during active smooth animation, never while idle."""
+    global precise_timer, winmm
+    if enabled == precise_timer or winmm is None:
+        return
+    if enabled:
+        if winmm.timeBeginPeriod(1) != 0:
+            winmm = None  # Normal Tk timing remains usable.
+            return
+    else:
+        winmm.timeEndPeriod(1)
+    precise_timer = enabled
 
 def tick():
-    global previous,last_mouse
-    now=time.monotonic()
+    global next_tick, tick_timer
+    # Keep polling even if a single frame failed (e.g. during a window change).
+    start = time.perf_counter()
+    delay = 100
+    try:
+        active = update_frame(start)
+        fps = max(POLL_FPS, ACTIVE_FPS[colors.performance_mode]) if active else POLL_FPS
+        set_smooth_timer(fps > POLL_FPS)
+        # Schedule against a running deadline. Discard lost frames after
+        # stalls instead of trying to replay them all in a burst.
+        interval = 1 / fps
+        if abs(next_tick-start) >= interval:
+            next_tick = start
+        next_tick += interval
+        delay = max(3, round((next_tick-time.perf_counter())*1000))
+    except Exception:
+        if health is not None:
+            health.sample.failed = True
+        raise
+    finally:
+        tick_timer = root.after(delay,tick)
+
+def update_frame(now):
+    global previous,last_mouse,last_draw,next_eco_draw
     point=wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(point))
     mouse=(point.x,point.y)
     cursor=((mouse[0]-c.winfo_rootx())/c.zoom,(mouse[1]-c.winfo_rooty())/c.zoom)
     near_face=play.near_face(cursor)
-    watched={1,2,*key_positions}
-    if show_keys.get():
-        watched.update(range(96,106))
-    pressed={k for k in watched if user32.GetAsyncKeyState(k)&0x8000}
+    polled={k for k in pen_input.keys.watched if user32.GetAsyncKeyState(k)&0x8000}
+    pressed,fresh=pen_input.keys.sample(polled,now)
+    buttons={k for k in (1,2) if user32.GetAsyncKeyState(k)&0x8000}
     pen_moved,pen_dx,pen_dy,pen_down,pen_tapped=pen_input.sample()
+    cursor_moved=last_mouse is not None and mouse!=last_mouse
+    if health is not None:
+        health.sample.inputs(fresh, cursor_moved, bool(buttons-previous), pen_input.take_pen_activity())
     if pen_down:
-        pressed.add(1)
+        buttons.add(1)
     if live.drag and live.drag['hit']:
-        pressed.discard(1)
+        buttons.discard(1)
         pen_tapped=False
-    fresh=pressed-previous
+    pressed.update(buttons)
+    fresh.update(buttons-previous)
     if pen_tapped:
         fresh.add(1)
+    shifts.tick(now, blocked=bool(play.kind or live.drag or pressed or fresh or menu_open
+                                  or now-live.last_key_time < .45))
     was_playing_toy = play.kind in TOYS
-    playing=play.update(now,cursor,pressed,near_face)
+    if shifts.active:
+        live.last_activity = now
+        playing = True
+    else:
+        playing=play.update(now,cursor,pressed,near_face)
     live.mouse_blocked=bool(near_face or play.near_neck(cursor) or playing or play.hover or
                             play.kind in ('paper','offer','invite','tap','chin') or
                             (live.drag and (live.drag.get('chin') or live.drag.get('tap'))))
-    cursor_moved=last_mouse is not None and mouse!=last_mouse
-    mouse_moved=cursor_moved or pen_moved
+    dragging=bool(live.drag and live.drag['moved'] and not colors.position_fixed.get())
+    mouse_moved=(cursor_moved or pen_moved) and not dragging
     if not live.paused and not live.mouse_blocked and mouse_moved:
         dx,dy=(mouse[0]-last_mouse[0], mouse[1]-last_mouse[1]) if cursor_moved else (pen_dx,pen_dy)
         live.mouse_offset = move_mini_mouse(live.mouse_offset, dx,dy)
@@ -1571,8 +1751,6 @@ def tick():
             live.until['left']=0
             live.stroke_key['left']=None
         for k in sorted(fresh-{1,2}):
-            if show_keys.get() and 96<=k<=105:
-                add_floating_key(k,now)
             if k in key_positions:
                 position = key_positions[k]
                 side='left' if position[0]<194 and now>=live.mouse_work_until else 'right'
@@ -1596,13 +1774,32 @@ def tick():
                     add_floating_key(k,now)
     previous=pressed
     last_mouse=mouse
+    # Prioritize the window move over deforming the coat while being carried.
+    # Keep full input cadence and wake immediately on keyboard input or play.
+    quiet = not (pressed or floating_keys or play.kind or play.hover or play.direction or shifts.active)
+    active = not live.paused and not (quiet and (dragging or now-live.last_activity > 3))
+    eco = colors.performance_mode == 'eco'
+    if not active:
+        next_eco_draw = 0.
+        if now-last_draw < (.115 if eco else .065):
+            return False
+    elif eco:
+        if now < next_eco_draw - .004:
+            return True
+        period = 1 / ACTIVE_FPS['eco']
+        next_eco_draw = (now if now-next_eco_draw >= period else next_eco_draw) + period
+    else:
+        next_eco_draw = 0.
     draw(now,mouse,pressed)
-    root.after(25,tick)
+    last_draw=now
+    if health is not None:
+        health.sample.frame(now, active, colors.performance_mode)
+    return active
 
 def start_drag(e):
     hit=False
     point=(e.x/c.zoom,e.y/c.zoom)
-    now=time.monotonic()
+    now=time.perf_counter()
     if play.kind in TOYS and play.kind!='box' and not live.paused:
         live.drag=dict(hit=True,moved=False,toy=True)
         return
@@ -1611,6 +1808,9 @@ def start_drag(e):
         live.drag=dict(x=e.x_root,y=e.y_root,hit=True,moved=False,tap=True)
         return
     drag=dict(x=e.x_root,y=e.y_root,wx=root.winfo_x(),wy=root.winfo_y(),moved=False)
+    if shifts.active:
+        live.drag=dict(drag,hit=True,handover=True)
+        return
     if play.kind=='box':
         live.drag=dict(drag,hit=True,box_point=point,box_entered=play.box_entered)
         return
@@ -1623,36 +1823,48 @@ def start_drag(e):
     chin=abs(point[0]-play.chin[0])<28 and abs(point[1]-play.chin[1])<17
     live.drag=dict(drag,hit=hit,chin=chin)
 
+def flush_drag(gesture):
+    gesture.pop('move_timer',None)
+    if live.drag is gesture and not colors.position_fixed.get():
+        root.geometry('+%d+%d' % gesture['destination'])
+
 def move_drag(e):
     if live.drag and not (live.drag.get('tap') or live.drag.get('toy')):
         dx,dy=e.x_root-live.drag['x'],e.y_root-live.drag['y']
         if live.drag.get('chin'):
             if not live.paused and max(abs(dx),abs(dy))>=3*c.zoom:
                 live.drag['rub']=True
-                play.begin('chin',time.monotonic(),.55,'left')
+                play.begin('chin',time.perf_counter(),.55,'left')
             return
         if live.drag['moved'] or max(abs(dx),abs(dy))>=5:
             live.drag['moved']=True
             if not colors.position_fixed.get():
-                root.geometry('+%d+%d'%(live.drag['wx']+dx,live.drag['wy']+dy))
+                # Coalesce high-rate mouse and pen moves without queuing a
+                # window resize for every report. Always keep the newest point.
+                live.drag['destination']=(live.drag['wx']+dx,live.drag['wy']+dy)
+                if 'move_timer' not in live.drag:
+                    live.drag['move_timer']=root.after(8,flush_drag,live.drag)
 
 def end_drag(e):
     global pet_count,last_pet
+    if live.drag and 'move_timer' in live.drag:
+        root.after_cancel(live.drag['move_timer'])
+        flush_drag(live.drag)
     gesture,live.drag=live.drag,None
     if gesture and 'box_point' in gesture:
         if not gesture['moved'] and play.kind=='box' and play.box_entered==gesture['box_entered']:
-            play.touch_box(time.monotonic(),gesture['box_point'])
+            play.touch_box(time.perf_counter(),gesture['box_point'])
         pet_count=0
         return
     if gesture and (gesture.get('rub') or gesture.get('tap') or gesture.get('toy')):
         if gesture.get('rub') and not live.paused:
-            play.begin('chin',time.monotonic(),.5,'left')
+            play.begin('chin',time.perf_counter(),.5,'left')
         pet_count=0
         return
-    if not gesture or gesture['moved'] or not gesture['hit'] or live.paused:
+    if not gesture or gesture['moved'] or not gesture['hit'] or gesture.get('handover') or live.paused:
         pet_count=0
         return
-    now=time.monotonic()
+    now=time.perf_counter()
     if live.expression=='annoyed' and now-live.expression_start<ANGER_DURATION:
         return
     pet_count=pet_count+1 if now-last_pet<=.65 else 1
@@ -1666,7 +1878,52 @@ def end_drag(e):
 
 def toggle_pause():
     live.paused=not live.paused
+    shifts.pause(live.paused, time.perf_counter())
     play.kind=''
+    # A release while paused must not leave a paw stuck. Re-read held keys
+    # on resume, discarding transient taps from the pause.
+    clear_strokes()
+    pen_input.keys.reset()
+
+def clear_strokes():
+    live.key_contact.clear()
+    live.pressed_until.clear()
+    for side in paw_rest:
+        live.stroke_key[side]=None
+        live.until[side]=0
+
+def restart_inputs_and_animation():
+    global previous,last_mouse,last_draw,next_tick,next_eco_draw,tick_timer
+    # Cancel our one scheduled callback. Never create a second animation loop.
+    if tick_timer is not None:
+        root.after_cancel(tick_timer)
+    try:
+        clear_strokes()
+        live.click_started.clear()
+        live.mouse_active_until = live.mouse_work_until = 0
+        live.last_key_time = 0
+        live.stroke_start = dict.fromkeys(paw_rest,-10.)
+        live.paw_positions = paw_rest.copy()
+        floating_keys.clear()
+        previous, last_mouse = set(), None
+        c.keyboard_style = None
+        last_draw, next_tick, next_eco_draw = -math.inf, 0., 0.
+        return pen_input.restart()
+    finally:
+        tick_timer = root.after(0,tick)
+
+def close_health():
+    global health
+    health = None
+
+def open_health():
+    global health
+    if health is not None:
+        health.focus()
+        return
+    health = HealthCheck(root,args.test_build,colors.path,profile_source,close_health,
+                         pen_input,lambda:(colors.performance_mode,live.paused),
+                         restart_inputs_and_animation)
 
 size_dialog = None
 transparency_dialog = None
@@ -1793,7 +2050,26 @@ painter = CoatPainter(root, c, colors, make_pose_preview)
 colors.short_tail.trace_add('write',lambda *_:painter.set_tail_shape())
 colors.open_painter = painter.open
 colors.drawing_thumbnail = painter.thumbnail
+
+def begin_handover(now):
+    global pet_count
+    play.begin('',now,0,'left')
+    play.hover = play.previous_pointer = play.anchor = None
+    play.circle_path.clear()
+    play.tap_squint_until = 0
+    live.last_activity = now
+    live.expression = ''
+    pet_count = 0
+
+def editing():
+    return sharing.choosing_file or any(isinstance(child, tk.Toplevel) for child in root.winfo_children())
+
+shifts = ShiftController(root, colors, begin_handover, editing)
+sharing = colors.sharing = CatSharing(root, colors, painter, shifts)
 menu=tk.Menu(root,tearoff=False)
+if args.test_build:
+    menu.add_command(label='Windows 测试版 · 小猫体检',state='disabled')
+    menu.add_separator()
 floating_menu=colors.attach(menu,open_size,open_transparency,open_brightness)
 floating_menu.add_checkbutton(label='显示浮字',variable=show_keys,command=toggle_key_display)
 style_menu=tk.Menu(floating_menu,tearoff=False)
@@ -1804,18 +2080,36 @@ style_menu.add_radiobutton(label='带底色的小键帽',variable=colors.floatin
                            value='keycap',command=colors.save)
 floating_menu.add_cascade(label='浮字样式',menu=style_menu)
 colors.add_theme(floating_menu,'浮字按键提示')
+shifts.attach(colors.custom_menu)
+shifts.menu.add_separator()
+shifts.menu.add_command(label='给小猫起名…',command=sharing.rename)
 menu.add_command(label='丢个纸团',command=play.toss)
 for label,toy in [('吹个泡泡','bubble'),('晃晃逗猫棒','wand'),('丢个纸箱','box')]:
-    menu.add_command(label=label,command=lambda toy=toy:play.start_toy(toy,time.monotonic()))
+    menu.add_command(label=label,command=lambda toy=toy:play.start_toy(toy,time.perf_counter()))
 menu.add_checkbutton(label='固定/自由小猫',variable=colors.position_fixed,command=colors.save)
 menu.add_command(label='暂停 / 继续动作',command=toggle_pause)
+menu.add_command(label='小猫体检…',command=open_health)
 updates = UpdateReminder(root, colors.path.parent)
-menu.add_command(label='检查更新…',command=lambda:updates.check(manual=True))
+if not args.test_build:
+    menu.add_command(label='检查更新…',command=lambda:updates.check(manual=True))
 menu.add_command(label='退出小猫VCC',command=root.destroy)
+menu_open = False
+
+def popup_menu(event):
+    global menu_open
+    menu_open = True
+    try:
+        state = 'disabled' if shifts.active else 'normal'
+        for label in ('自定义','丢个纸团','吹个泡泡','晃晃逗猫棒','丢个纸箱'):
+            menu.entryconfigure(label,state=state)
+        menu.tk_popup(event.x_root,event.y_root)
+    finally:
+        menu_open = False
+
 c.bind('<ButtonPress-1>',start_drag)
 c.bind('<B1-Motion>',move_drag)
 c.bind('<ButtonRelease-1>',end_drag)
-c.bind('<Button-3>',lambda e:menu.tk_popup(e.x_root,e.y_root))
+c.bind('<Button-3>',popup_menu)
 root.bind('<Escape>',lambda e:root.destroy())
 
 def setup_windows_shortcuts():
@@ -1879,15 +2173,18 @@ if (!$wasRegistered -or [IO.File]::ReadAllText($env:VCC_LINK_STAMP) -cne $env:VC
         # A read-only profile or an unavailable shell should not prevent play.
         pass
 
-pen_input=PenInput()
+pen_input=PenInput(key_positions)
+stop_health_launcher = health_launch.listen(root,args.test_build,open_health)
 tick()
 if args.smoke_test:
     root.after(1200,root.destroy)
-elif __name__ == '__main__':
+elif __name__ == '__main__' and not args.test_build:
     root.after_idle(setup_windows_shortcuts)
     root.after(5000,updates.daily)
 try:
     root.mainloop()
 finally:
+    stop_health_launcher()
+    set_smooth_timer(False)
     pen_input.close()
 

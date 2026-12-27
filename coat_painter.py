@@ -120,6 +120,15 @@ def atlas(show_legs=True,short_tail=False):
     return ids
 
 
+@lru_cache(maxsize=4)
+def paint_masks(show_legs,short):
+    # Read-only masks shared by the pet, editor and thumbnails of both tail lengths.
+    ids=atlas(show_legs=show_legs,short_tail=short)
+    mask=ids.point(lambda n:255 if n else 0)
+    area=mask.filter(ImageFilter.MinFilter(5))
+    return ids,mask,area,ImageChops.subtract(mask,area)
+
+
 def outline_guide(ids,parts,adjacent_to=None):
     # Trace the exact regions that attach paint to each moving body part.
     guide=Image.new('RGBA',ids.size)
@@ -188,23 +197,19 @@ class CoatPainter:
         self.window=None
         self.record=None
         self.images={}
+        self.projections={}
         self.parts={}
         self.make_preview=make_preview
         self.preview_redraw=None
         self.preview_pending=None
+        self.gallery_pending=None
         self.set_tail_shape()
 
     def set_tail_shape(self):
         short=self.settings.short_tail.get()
-        self.ids=atlas(short_tail=short)
-        self.outside=self.ids.point(lambda n: 255 if n==0 else 0)
-        silhouette=ImageChops.invert(self.outside)
-        self.paint_area=silhouette.filter(ImageFilter.MinFilter(5))
-        self.outer_rim=ImageChops.subtract(silhouette,self.paint_area)
-        self.body_ids=atlas(show_legs=False,short_tail=short)
-        self.body_mask=self.body_ids.point(lambda n:255 if n else 0)
-        self.body_area=self.body_mask.filter(ImageFilter.MinFilter(5))
-        self.body_rim=ImageChops.subtract(self.body_mask,self.body_area)
+        self.ids,silhouette,self.paint_area,self.outer_rim=paint_masks(True,short)
+        self.outside=ImageChops.invert(silhouette)
+        self.body_ids,self.body_mask,self.body_area,self.body_rim=paint_masks(False,short)
         self.forelegs=self.ids.point(lambda n:255 if n>=LAYERS.index('left')+1 else 0)
         self.record=None
         self.parts.clear()
@@ -212,7 +217,7 @@ class CoatPainter:
         if self.window and self.window.winfo_exists():
             self.tail_guide_pixels=outline_guide(self.ids,('tail',),adjacent_to='body')
             self.display_size=(0,0)
-            self.refresh()
+            self.refresh_eyes()
 
     def active(self):
         record=self.settings.active_drawing()
@@ -256,17 +261,45 @@ class CoatPainter:
         y0=math.floor(min(y for x,y in corners))-2
         width=math.ceil(max(x for x,y in corners))-x0+2
         height=math.ceil(max(y for x,y in corners))-y0+2
+        # Keep one image per part. If it has only translated, move the Tk
+        # image instead of rebuilding its mesh. Compare against the rendered
+        # pose (not the previous frame) so sub-pixel changes cannot drift.
+        zoom=self.canvas.zoom
+        style=(zoom,self.canvas.tone)
+        cached=self.images.get(part)
+        if cached is not None:
+            old_style,old,ox,oy=self.projections[part]
+            if style==old_style:
+                dx=round((corners[4][0]-old[4][0])*zoom)/zoom
+                dy=round((corners[4][1]-old[4][1])*zoom)/zoom
+                epsilon=.4/zoom
+                if all(abs(x-a-dx)<epsilon and abs(y-b-dy)<epsilon
+                       for (x,y),(a,b) in zip(corners,old)):
+                    self.canvas.create_image(ox+dx,oy+dy,anchor='nw',image=cached,tags=tag or ())
+                    return
+        # Every vertex starts from the same centre tangent. Compute its
+        # inverse once, then refine only vertices that need curvature.
+        cx,cy=corners[4]
+        ax,ay=pos(w/2+1,h/2)
+        bx,by=pos(w/2,h/2+1)
+        ax,ay,bx,by=ax-cx,ay-cy,bx-cx,by-cy
+        det=ax*by-ay*bx
+        initial=(by/det,-bx/det,-ay/det,ax/det) if abs(det)>=.0001 else (0,0,0,0)
         def inverse(x,y):
-            a,b=w/2,h/2
-            for _ in range(3):
+            ex,ey=x+x0-cx,y+y0-cy
+            ia,ib,ic,id_=initial
+            a,b=w/2+ia*ex+ib*ey,h/2+ic*ex+id_*ey
+            for _ in range(2):
                 px,py=pos(a,b)
+                ex,ey=x+x0-px,y+y0-py
+                if abs(ex)+abs(ey)<.02:
+                    break
                 ax,ay=pos(a+1,b)
                 bx,by=pos(a,b+1)
                 ax,ay,bx,by=ax-px,ay-py,bx-px,by-py
                 det=ax*by-ay*bx
                 if abs(det)<.0001:
                     break
-                ex,ey=x+x0-px,y+y0-py
                 a+=(by*ex-bx*ey)/det
                 b+=(ax*ey-ay*ex)/det
                 if abs(ex)+abs(ey)<.08:
@@ -282,8 +315,10 @@ class CoatPainter:
                 mesh.append(((l,t,r,b),quad))
         warped=image.transform((width,height),Image.Transform.MESH,mesh,Image.Resampling.BILINEAR)
         base=self.record['base']
-        self.images[part]=self.canvas.photo(warped,fur_base='#fe00ff' if base=='#ff00ff' else base)
-        self.canvas.create_image(x0,y0,anchor='nw',image=self.images[part],tags=tag or ())
+        photo=self.canvas.photo(warped,fur_base='#fe00ff' if base=='#ff00ff' else base,reusable=cached)
+        self.images[part]=photo
+        self.projections[part]=(style,corners,x0,y0)
+        self.canvas.create_image(x0,y0,anchor='nw',image=photo,tags=tag or ())
 
     def open(self):
         if self.window is not None and self.window.winfo_exists():
@@ -318,7 +353,7 @@ class CoatPainter:
         sidebar.grid(row=0,column=1,sticky='n',padx=(8,0))
         if self.make_preview:
             self.preview_redraw=self.make_preview(sidebar,self)
-            self.window.bind('<Destroy>',self.close_preview,add='+')
+        self.window.bind('<Destroy>',self.close_preview,add='+')
         self.gallery_index=tk.IntVar(self.window)
         self.gallery=ttk.LabelFrame(sidebar,text='最近保存')
         self.preview_item=self.board.create_image(0,0,anchor='nw')
@@ -379,6 +414,7 @@ class CoatPainter:
         self.board.bind('<ButtonRelease-1>',lambda e:setattr(self,'last',None))
         active=self.settings.active_drawing()
         self.refresh_history(self.settings.drawings.index(active)+1 if active else 0)
+        self.settings.watch_eyes(self.window, self.refresh_eyes)
         self.board.bind('<Configure>',lambda event:self.display_board(event.width,event.height))
         self.window.update_idletasks()
         width=min(self.window.winfo_reqwidth(),self.window.winfo_screenwidth()-40)
@@ -390,6 +426,7 @@ class CoatPainter:
         self.window.deiconify()
 
     def refresh_history(self,selection):
+        self.cancel_gallery_refresh()
         history=self.settings.drawings
         self.capacity.configure(text=f'最多保存最近 {MAX_DRAWINGS} 只小猫 · 已存 {len(history)} 只 · 剩余 {MAX_DRAWINGS-len(history)} 个名额')
         self.choice.configure(values=['新画一只']+[f'{i}. {item["name"]}' for i,item in enumerate(history,1)])
@@ -418,17 +455,13 @@ class CoatPainter:
         if not messagebox.askyesno('删除这只小猫',f'确定删除第 {selection} 只小猫（{item["name"]}）吗？',
                                    parent=self.window,default='no'):
             return
-        active=self.settings.using_drawing
         deleting_active=item is self.settings.active_drawing()
         self.settings.drawings=history[:selection-1]+history[selection:]
-        if deleting_active:
-            self.settings.using_drawing=False
-        if not self.settings.save():
+        saved=(self.settings.switch_member(self.settings.current['身体'])
+               if deleting_active else self.settings.save())
+        if not saved:
             self.settings.drawings=history
-            self.settings.using_drawing=active
             return
-        if deleting_active:
-            self.settings.variables['身体'].set(self.settings.current['身体'])
         self.refresh_history(min(selection,len(self.settings.drawings)))
 
     def select_thumbnail(self):
@@ -449,24 +482,47 @@ class CoatPainter:
         self.undo_stack=[]
         self.refresh()
 
-    def compose(self,base,paint,body_only=False):
+    def compose(self,base,paint,body_only=False,look=None):
+        if look is None:
+            look=(*self.settings.eye_colors(),self.settings.current['瞳孔'],self.settings.short_tail.get())
+        left,right,pupil,short=look
+        _,mask,area,rim=paint_masks(not body_only,short)
         bg=Image.new('RGB',SIZE,'#e6e4df')
-        bg.paste(base,(0,0,*SIZE),self.body_mask if body_only else ImageChops.invert(self.outside))
-        area=self.body_area if body_only else self.paint_area
+        bg.paste(base,(0,0,*SIZE),mask)
         bg.paste(paint,mask=ImageChops.darker(area,paint.getchannel('A')))
-        bg.paste(coat_outline(base),(0,0,*SIZE),self.body_rim if body_only else self.outer_rim)
+        bg.paste(coat_outline(base),(0,0,*SIZE),rim)
         d=ImageDraw.Draw(bg)
-        for x in (316,459):
-            d.ellipse([pixel(x-50,205),pixel(x+50,287)],fill=self.settings.current['眼睛'],outline='#171717',width=2)
-            d.ellipse([pixel(x-14,216),pixel(x+14,276)],fill=self.settings.current['瞳孔'])
+        for x,iris in zip((316,459),(left,right)):
+            d.ellipse([pixel(x-50,205),pixel(x+50,287)],fill=iris,outline='#171717',width=2)
+            d.ellipse([pixel(x-14,216),pixel(x+14,276)],fill=pupil)
         for start,end in ((301,230),(477,547)):
             for i in range(3):
                 d.line([pixel(start,325+i*19),pixel(end,334+i*32)],fill='#888580',width=1)
         return bg
 
     def thumbnail(self,item,size):
-        preview=self.compose(item['base'],texture(item))
+        preview=self.compose(item['base'],texture(item),look=self.settings.member_look(item.get('member_id')))
         return ImageTk.PhotoImage(preview.resize(size,Image.Resampling.LANCZOS))
+
+    def refresh_eyes(self):
+        # Do not reload the selected drawing: the canvas may have unsaved strokes.
+        self.refresh()
+        # Redraw one saved cat at a time to keep the UI responsive with a full gallery.
+        self.cancel_gallery_refresh()
+        buttons=self.gallery.winfo_children()
+        def update_next(i):
+            self.gallery_pending=None
+            if i<len(buttons):
+                image=self.thumbnail(self.settings.drawings[i],(53,63))
+                buttons[i].configure(image=image)
+                self.thumbnails[i]=image
+                self.gallery_pending=self.window.after(10,update_next,i+1)
+        self.gallery_pending=self.window.after(40,update_next,0)
+
+    def cancel_gallery_refresh(self):
+        if self.gallery_pending is not None:
+            self.window.after_cancel(self.gallery_pending)
+            self.gallery_pending=None
 
     def refresh(self):
         show=self.show_legs.get()
@@ -513,6 +569,7 @@ class CoatPainter:
 
     def close_preview(self,event):
         if event.widget is self.window:
+            self.cancel_gallery_refresh()
             if self.preview_pending is not None:
                 self.window.after_cancel(self.preview_pending)
                 self.preview_pending=None
@@ -580,10 +637,13 @@ class CoatPainter:
             self.paint,self.underpaint=self.undo_stack.pop()
             self.refresh()
 
-    def choose_replacement(self,drawings):
-        dialog=tk.Toplevel(self.window)
+    def choose_replacement(self,drawings,parent=None):
+        parent=parent or self.window
+        dialog=tk.Toplevel(parent)
+        dialog.withdraw()
         dialog.title('选择要替换的小猫')
-        dialog.transient(self.window)
+        dialog.transient(parent)
+        dialog.attributes('-topmost',True)
         dialog.resizable(False,False)
         panel=ttk.Frame(dialog,padding=10)
         panel.pack()
@@ -615,12 +675,16 @@ class CoatPainter:
         dialog.bind('<Escape>',lambda event:dialog.destroy())
         dialog.update_idletasks()
         width,height=dialog.winfo_reqwidth(),dialog.winfo_reqheight()
-        x=self.window.winfo_rootx()+(self.window.winfo_width()-width)//2
-        y=self.window.winfo_rooty()+(self.window.winfo_height()-height)//2
+        x=max(0,min(parent.winfo_screenwidth()-width,parent.winfo_rootx()+(parent.winfo_width()-width)//2))
+        y=max(0,min(parent.winfo_screenheight()-height-70,parent.winfo_rooty()+(parent.winfo_height()-height)//2))
         dialog.geometry(f'+{x}+{y}')
+        dialog.deiconify()
+        previous_grab=parent.grab_current()
         dialog.grab_set()
         cancel.focus_set()
-        self.window.wait_window(dialog)
+        parent.wait_window(dialog)
+        if previous_grab and previous_grab.winfo_exists():
+            previous_grab.grab_set()
         return replacement
 
     def commit(self):
@@ -633,9 +697,15 @@ class CoatPainter:
         same_art=(original is not None and original['base']==self.base
                   and texture(original).tobytes()==self.paint.tobytes()
                   and original.get('underpaint')==record.get('underpaint'))
-        others=[a for a in self.settings.drawings if not (same_art and a is original)
-                and (a['name'],a['base'],a['png'],a.get('underpaint'))!=(name,self.base,png,record.get('underpaint'))]
         previous=self.settings.drawings
+        # Renaming a cat must not break its shifts, even if another cat has the same name.
+        retained=original if same_art else next((a for a in previous
+            if (a['name'],a['base'],a['png'],a.get('underpaint'))==(name,self.base,png,record.get('underpaint'))),None)
+        if retained is not None and 'member_id' in retained:
+            record['member_id']=retained['member_id']
+            if retained.get('preset'):
+                record['preset']=retained['preset']
+        others=[a for a in previous if a is not retained]
         if len(others)>=MAX_DRAWINGS:
             replacement=self.choose_replacement(others)
             if replacement is None:
